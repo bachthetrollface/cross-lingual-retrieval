@@ -1,0 +1,119 @@
+# Cross-language passage retrieval
+
+Sentence Transformers bi-encoders fine-tuned on English–Vietnamese mMARCO v2. mE5 keeps its retrieval prefixes, BGE-M3 uses dense CLS pooling, and the masked language models use mean pooling. [mMARCO release](https://github.com/unicamp-dl/mMARCO) · [Sentence Transformers modules](https://sbert.net/docs/sentence_transformer/usage/custom_models.html)
+
+## Setup
+
+Use Python 3.12 on the two-T4 host. Setup defaults to PyTorch 2.15.0 with CUDA 13.2. Set `CUDA_WHEEL=cu126` for a CUDA 12 host or `CUDA_WHEEL=cpu` for local checks. The other dependencies are pinned in `requirements.txt`. [PyTorch CUDA support matrix](https://github.com/pytorch/pytorch/blob/v2.15.0/RELEASE.md#pytorch-cuda-support-matrix)
+
+```bash
+bash scripts/setup.sh
+source .venv/bin/activate
+wandb login
+python -m retrieval.data
+```
+
+Data preparation samples one random triple per selected query ID from the released training triples, then makes query-disjoint splits of 10,000 and 1,000. English and Vietnamese text are joined by the released query and passage IDs. Allow roughly 8 GB of scratch space. Preparation removes its temporary downloads after saving `data/mmarco-sample.json`.
+
+### Kaggle notebook
+
+Select **GPU T4 x2** and enable Internet in a Python 3.12 or 3.13 notebook. Copy the checkout to `/kaggle/working/cross-lingual-retrieval` if you attached it as an input. Keep the environment and download caches in `/tmp` so the notebook output contains the sample, checkpoints, and logs. [Kaggle notebook storage and session limits](https://www.kaggle.com/docs/notebooks)
+
+```python
+import os
+import subprocess
+import sys
+from kaggle_secrets import UserSecretsClient
+
+os.chdir("/kaggle/working/cross-lingual-retrieval")
+if not os.environ.get("HF_TOKEN"):
+    os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+os.environ["HF_HOME"] = "/tmp/retrieval-hf"
+os.environ["TEACHER_CACHE_DIR"] = "/tmp/retrieval-teachers"
+venv = "/tmp/retrieval-venv"
+subprocess.run(["bash", "scripts/setup.sh"], check=True, env={
+    **os.environ, "CUDA_WHEEL": "cu126", "VENV_DIR": venv, "PYTHON": sys.executable,
+})
+os.environ["PYTHON"] = f"{venv}/bin/python"
+```
+
+Run training in a separate notebook cell. `--device cuda` makes a GPU setup problem fail immediately. Use `--sample /kaggle/input/.../mmarco-sample.json` to reuse a prepared sample. Pass the same sample to teacher caching and distillation.
+
+```bash
+%%bash
+set -e
+"$PYTHON" -c 'import torch; assert torch.cuda.device_count() == 2; print(torch.cuda.get_device_name(0), torch.version.cuda)'
+"$PYTHON" -m retrieval.data
+bash scripts/train.sh me5-small --device cuda --wandb-mode offline
+```
+
+## Training
+
+```bash
+for model in me5-small me5-base me5-large bge-m3 xlm-roberta mbert mminilmv2-l6 mminilmv2-l12; do
+  bash scripts/train.sh "$model"
+done
+```
+
+Use `bash scripts/train.sh me5-small` for a single run. `GPUS=1` selects one GPU and `WANDB_MODE=offline` logs locally. Use `RUN_DIR=runs/name` for a repeat with different settings.
+
+Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large and BGE-M3.
+
+Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large and BGE-M3. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. W&B and `history.json` record per-direction metrics.
+
+## DistillCSE
+
+```bash
+# Uses the best supervised mE5-large and BGE-M3 checkpoints and pretrained Qwen3.
+bash scripts/cache_teachers.sh all
+# For one run, use bash scripts/distill.sh me5-small ensemble.
+
+# Run all individual-teacher and ensemble comparisons.
+for student in me5-small me5-base xlm-roberta mbert mminilmv2-l6 mminilmv2-l12; do
+  for teacher in me5-large bge-m3 qwen3-0.6b ensemble; do
+    bash scripts/distill.sh "$student" "$teacher"
+  done
+done
+```
+
+Students start from the same pretrained weights as the supervised comparison. The loss adds `0.2 × KL` to the supervised contrastive loss over the same query–passage candidates. The ensemble averages teacher cosine logits before the softmax and Group-P shuffles scaled logits within cumulative-probability bands (`P=0.1`). Cached teacher embeddings let the student rebuild scores for each shuffled global batch. [LM-KD reference](https://github.com/phongdq25/LM-KD/blob/4fecdf46f19edd5809dcf0838ac5852cee05034a/src/baselines/embedding/distillcse/loss.py) · [DistillCSE paper](https://aclanthology.org/2023.findings-emnlp.547/)
+
+To use your own teachers, cache each model separately. Pass an exported checkpoint directory containing the config, tokenizer, and weights, or a Hugging Face model ID. `HF_TOKEN` supplies access to private models. You can pin a Hub branch, tag, or commit with `--checkpoint-revision`.
+
+```bash
+bash scripts/cache_teachers.sh me5-large --checkpoint /kaggle/input/my-teachers/me5-large
+bash scripts/cache_teachers.sh bge-m3 --checkpoint username/vi-en-bge-m3 --checkpoint-revision main
+bash scripts/cache_teachers.sh qwen3-0.6b
+bash scripts/distill.sh me5-small ensemble --device cuda --wandb-mode offline
+```
+
+## Evaluation
+
+```bash
+bash scripts/evaluate.sh me5-small
+bash scripts/evaluate.sh me5-small --checkpoint runs/me5-small/best
+bash scripts/evaluate.sh me5-small --checkpoint runs/me5-small-distill-ensemble/best
+
+# A targeted full-corpus run
+bash scripts/evaluate.sh me5-small --suites miracl --pairs vi-en en-en --scope full --query-batch-size 128
+```
+
+| Suite | Query → passage language pairs |
+| --- | --- |
+| mMARCO dev-small, TREC DL 2019 and 2020 | vi→en, en→vi, en→en, vi→vi, en→fr, en→zh |
+| MIRACL dev | en→en, fr→fr, zh→zh, vi→en, en→fr, en→zh |
+
+TREC DL supplies the judged MS MARCO test topics and graded qrels. The test queries are translated where needed. MIRACL cross-language cases translate the original queries while retaining the source passage collection and judgments. MIRACL has no native Vietnamese corpus. [TREC 2019](https://trec.nist.gov/data/deep2019.html) · [TREC 2020](https://trec.nist.gov/data/deep2020.html) · [MIRACL](https://project-miracl.github.io/)
+
+The default pooled benchmark ranks all judged passages plus up to 50,000 seeded distractors per corpus. mMARCO pools share passage IDs across languages. Use `--scope full` for exhaustive retrieval over disk-backed vectors. English MIRACL alone requires about 63 GiB of vectors per 1,024-dimensional model.
+
+Reports in `reports/` contain Recall, MRR, and graded nDCG at 5, 10, and 20 for each pair. TREC Recall and MRR count grades 2 and 3 as relevant. The timed phase includes query tokenization, encoding, search, and returned IDs. It reports average, p50, and p99 for batch latency, throughput, process RSS, and per-batch peak CUDA memory, plus overall queries per second. Translation and index construction happen before timing. Use `--query-batch-size 1` to measure single-query latency.
+
+## Push to Hugging Face
+
+Set `HF_TOKEN` with write access to the destination. The script uploads model files from the checkpoint and prints the commit URL. New repos are private by default. Add `--public` to create a public repo. [Hugging Face access tokens](https://huggingface.co/docs/hub/en/security-tokens)
+
+```bash
+bash scripts/push_to_hub.sh runs/me5-small/best username/vi-en-me5-small
+bash scripts/evaluate.sh me5-small --checkpoint username/vi-en-me5-small
+```
