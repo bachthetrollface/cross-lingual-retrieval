@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from retrieval.data import DIRECTIONS, Sample
-from retrieval.train import main
+from retrieval.train import main, save_best
 
 
 class TinyEncoder(nn.Module):
@@ -19,6 +19,39 @@ class TinyEncoder(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
         self.weight = nn.Parameter(torch.tensor(1.0))
+
+    def save(self, path: Path) -> None:
+        path.mkdir()
+        (path / "model.safetensors").touch()
+
+
+class CheckpointRetentionTest(unittest.TestCase):
+    def test_save_keeps_the_two_latest_best_epochs(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            encoder = TinyEncoder()
+            for epoch, expected in ((1, ["epoch-01"]), (3, ["epoch-01", "epoch-03"]), (5, ["epoch-03", "epoch-05"])):
+                save_best(encoder, output, epoch, {"epoch": epoch})
+                self.assertEqual(sorted(path.name for path in output.glob("epoch-*")), expected)
+                self.assertEqual((output / "best").readlink(), Path(expected[-1]))
+                if len(expected) == 2:
+                    self.assertEqual((output / "previous-best").readlink(), Path(expected[0]))
+                else:
+                    self.assertFalse((output / "previous-best").is_symlink())
+
+    def test_failed_save_preserves_existing_checkpoints(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            encoder = TinyEncoder()
+            save_best(encoder, output, 1, {"epoch": 1})
+            save_best(encoder, output, 2, {"epoch": 2})
+            with patch.object(encoder, "save", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    save_best(encoder, output, 3, {"epoch": 3})
+
+            self.assertEqual(sorted(path.name for path in output.glob("epoch-*")), ["epoch-01", "epoch-02"])
+            self.assertEqual((output / "best").readlink(), Path("epoch-02"))
+            self.assertEqual((output / "previous-best").readlink(), Path("epoch-01"))
 
 
 class TrainingProtocolTest(unittest.TestCase):

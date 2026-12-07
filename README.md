@@ -59,7 +59,7 @@ XLM-RoBERTa Large has 24 layers and a hidden size of 1,024. Google's official mu
 
 Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large, BGE-M3, and XLM-RoBERTa Large.
 
-Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large, BGE-M3, and XLM-RoBERTa Large. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. W&B and `history.json` record per-direction metrics.
+Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large, BGE-M3, and XLM-RoBERTa Large. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. Each improvement moves the former best to `runs/<name>/previous-best` and removes any older retained checkpoint. W&B and `history.json` record per-direction metrics.
 
 ## DistillCSE
 

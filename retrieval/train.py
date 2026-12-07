@@ -141,19 +141,31 @@ def validate(encoder: DenseEncoder, sample: Sample, workers: Workers, batch_size
 
 
 def save_best(encoder: DenseEncoder, output: Path, epoch: int, metrics: dict) -> None:
-    destination = output / f"epoch-{epoch:02}"
+    checkpoint = Path(f"epoch-{epoch:02}")
+    best = output / "best"
+    previous_best = output / "previous-best"
+    current = best.readlink() if best.is_symlink() else None
+    oldest = previous_best.readlink() if previous_best.is_symlink() else None
+    links = [(best, checkpoint)]
+    if current is not None:
+        links.insert(0, (previous_best, current))
+
     with TemporaryDirectory(dir=output) as temporary:
-        staging = Path(temporary) / "checkpoint"
+        pending_dir = Path(temporary)
+        staging = pending_dir / "checkpoint"
         encoder.save(staging)
         write_json(staging / "validation.json", metrics)
-        staging.replace(destination)
-    best = output / "best"
-    previous = best.resolve() if best.is_symlink() else None
-    pending = output / ".best"
-    pending.symlink_to(destination.name, target_is_directory=True)
-    pending.replace(best)
-    if previous is not None:
-        shutil.rmtree(previous)
+        for link, target in links:
+            (pending_dir / link.name).symlink_to(target, target_is_directory=True)
+        staging.replace(output / checkpoint)
+        for link, _ in links:
+            (pending_dir / link.name).replace(link)
+
+    if oldest is None or oldest in (current, checkpoint) or oldest.parent != Path("."):
+        return
+    expired = output / oldest
+    if expired.name.startswith("epoch-") and not expired.is_symlink() and (expired / "validation.json").is_file():
+        shutil.rmtree(expired)
 
 
 def direction_metrics(direction: tuple[str, str], values: torch.Tensor) -> dict[str, float]:
