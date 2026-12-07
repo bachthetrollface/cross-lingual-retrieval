@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 model=${1:?Usage: scripts/train.sh MODEL [training options]}
 shift
-python_bin="${PYTHON:-python}"
+python_bin="${PYTHON:-python3}"
 gpus="${GPUS:-2}"
 export TOKENIZERS_PARALLELISM=false
 args=("$model" --output "${RUN_DIR:-runs/$model}" "$@")

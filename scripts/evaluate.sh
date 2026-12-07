@@ -2,4 +2,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-exec "${PYTHON:-python}" -m retrieval.evaluate "$@"
+exec "${PYTHON:-python3}" -m retrieval.evaluate "$@"

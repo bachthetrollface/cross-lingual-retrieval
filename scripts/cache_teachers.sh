@@ -12,10 +12,10 @@ esac
 
 for model in "${models[@]}"; do
   if [[ "$model" == qwen3-0.6b ]]; then
-    "${PYTHON:-python}" -m retrieval.distillation "$model" \
+    "${PYTHON:-python3}" -m retrieval.distillation "$model" \
       --output "${TEACHER_CACHE_DIR:-data/teachers}/$model.pt" "$@"
   else
-    "${PYTHON:-python}" -m retrieval.distillation "$model" \
+    "${PYTHON:-python3}" -m retrieval.distillation "$model" \
       --checkpoint "${TEACHER_RUNS_DIR:-runs}/$model/best" \
       --output "${TEACHER_CACHE_DIR:-data/teachers}/$model.pt" "$@"
   fi

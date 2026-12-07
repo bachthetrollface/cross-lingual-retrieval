@@ -48,6 +48,10 @@ MODELS = {
         pooling="cls", learning_rate=1e-5, checkpoint_gradients=True,
     ),
     "xlm-roberta": ModelSpec("FacebookAI/xlm-roberta-base", "e73636d4f797dec63c3081bb6ed5c7b0bb3f2089"),
+    "xlm-roberta-large": ModelSpec(
+        "FacebookAI/xlm-roberta-large", "c23d21b0620b635a76227c604d44e43a9f0ee389",
+        learning_rate=1e-5, checkpoint_gradients=True,
+    ),
     "mbert": ModelSpec("google-bert/bert-base-multilingual-cased", "3f076fdb1ab68d5b2880cb87a0886f315b8146f8"),
     "mminilmv2-l6": ModelSpec(
         "nreimers/mMiniLMv2-L6-H384-distilled-from-XLMR-Large", "160deb78aca30f63754e512a93337ce8013a32ca",

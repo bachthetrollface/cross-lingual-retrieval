@@ -4,20 +4,19 @@ Sentence Transformers bi-encoders fine-tuned on English–Vietnamese mMARCO v2. 
 
 ## Setup
 
-Use Python 3.12 on the two-T4 host. Setup defaults to PyTorch 2.15.0 with CUDA 13.2. Set `CUDA_WHEEL=cu126` for a CUDA 12 host or `CUDA_WHEEL=cpu` for local checks. The other dependencies are pinned in `requirements.txt`. [PyTorch CUDA support matrix](https://github.com/pytorch/pytorch/blob/v2.15.0/RELEASE.md#pytorch-cuda-support-matrix)
+Use Python 3.12 or 3.13. Setup installs the pinned packages directly with `python3 -m pip`. Set `PYTHON` to use a specific interpreter. Setup defaults to PyTorch 2.15.0 with CUDA 13.2. Set `CUDA_WHEEL=cu126` for a CUDA 12 host or `CUDA_WHEEL=cpu` for local checks. [PyTorch CUDA support matrix](https://github.com/pytorch/pytorch/blob/v2.15.0/RELEASE.md#pytorch-cuda-support-matrix)
 
 ```bash
 bash scripts/setup.sh
-source .venv/bin/activate
 wandb login
-python -m retrieval.data
+python3 -m retrieval.data
 ```
 
 Data preparation samples one random triple per selected query ID from the released training triples, then makes query-disjoint splits of 10,000 and 1,000. English and Vietnamese text are joined by the released query and passage IDs. Allow roughly 8 GB of scratch space. Preparation removes its temporary downloads after saving `data/mmarco-sample.json`.
 
 ### Kaggle notebook
 
-Select **GPU T4 x2** and enable Internet in a Python 3.12 or 3.13 notebook. Copy the checkout to `/kaggle/working/cross-lingual-retrieval` if you attached it as an input. Keep the environment and download caches in `/tmp` so the notebook output contains the sample, checkpoints, and logs. [Kaggle notebook storage and session limits](https://www.kaggle.com/docs/notebooks)
+Select **GPU T4 x2** and enable Internet in a Python 3.12 or 3.13 notebook. Copy the checkout to `/kaggle/working/cross-lingual-retrieval` if you attached it as an input. Run the setup cell before importing PyTorch or Transformers. Download caches go in `/tmp` to keep them out of notebook outputs. [Kaggle notebook storage and session limits](https://www.kaggle.com/docs/notebooks)
 
 ```python
 import os
@@ -30,11 +29,10 @@ if not os.environ.get("HF_TOKEN"):
     os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
 os.environ["HF_HOME"] = "/tmp/retrieval-hf"
 os.environ["TEACHER_CACHE_DIR"] = "/tmp/retrieval-teachers"
-venv = "/tmp/retrieval-venv"
+os.environ["PYTHON"] = sys.executable
 subprocess.run(["bash", "scripts/setup.sh"], check=True, env={
-    **os.environ, "CUDA_WHEEL": "cu126", "VENV_DIR": venv, "PYTHON": sys.executable,
+    **os.environ, "CUDA_WHEEL": "cu126",
 })
-os.environ["PYTHON"] = f"{venv}/bin/python"
 ```
 
 Run training in a separate notebook cell. `--device cuda` makes a GPU setup problem fail immediately. Use `--sample /kaggle/input/.../mmarco-sample.json` to reuse a prepared sample. Pass the same sample to teacher caching and distillation.
@@ -50,16 +48,18 @@ bash scripts/train.sh me5-small --device cuda --wandb-mode offline
 ## Training
 
 ```bash
-for model in me5-small me5-base me5-large bge-m3 xlm-roberta mbert mminilmv2-l6 mminilmv2-l12; do
+for model in me5-small me5-base me5-large bge-m3 xlm-roberta xlm-roberta-large mbert mminilmv2-l6 mminilmv2-l12; do
   bash scripts/train.sh "$model"
 done
 ```
 
 Use `bash scripts/train.sh me5-small` for a single run. `GPUS=1` selects one GPU and `WANDB_MODE=offline` logs locally. Use `RUN_DIR=runs/name` for a repeat with different settings.
 
-Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large and BGE-M3.
+XLM-RoBERTa Large has 24 layers and a hidden size of 1,024. Google's official multilingual BERT checkpoint is Base, with 12 layers and a hidden size of 768. [XLM-RoBERTa Large config](https://huggingface.co/FacebookAI/xlm-roberta-large/blob/c23d21b0620b635a76227c604d44e43a9f0ee389/config.json) · [Google BERT releases](https://github.com/google-research/bert#pre-trained-models)
 
-Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large and BGE-M3. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. W&B and `history.json` record per-direction metrics.
+Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large, BGE-M3, and XLM-RoBERTa Large.
+
+Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large, BGE-M3, and XLM-RoBERTa Large. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. W&B and `history.json` record per-direction metrics.
 
 ## DistillCSE
 
@@ -68,8 +68,8 @@ Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large 
 bash scripts/cache_teachers.sh all
 # For one run, use bash scripts/distill.sh me5-small ensemble.
 
-# Run all individual-teacher and ensemble comparisons.
-for student in me5-small me5-base xlm-roberta mbert mminilmv2-l6 mminilmv2-l12; do
+# Run individual-teacher and ensemble comparisons for the smaller encoders in the sweep.
+for student in me5-small me5-base mbert mminilmv2-l6 mminilmv2-l12; do
   for teacher in me5-large bge-m3 qwen3-0.6b ensemble; do
     bash scripts/distill.sh "$student" "$teacher"
   done
@@ -77,6 +77,8 @@ done
 ```
 
 Students start from the same pretrained weights as the supervised comparison. The loss adds `0.2 × KL` to the supervised contrastive loss over the same query–passage candidates. The ensemble averages teacher cosine logits before the softmax and Group-P shuffles scaled logits within cumulative-probability bands (`P=0.1`). Cached teacher embeddings let the student rebuild scores for each shuffled global batch. [LM-KD reference](https://github.com/phongdq25/LM-KD/blob/4fecdf46f19edd5809dcf0838ac5852cee05034a/src/baselines/embedding/distillcse/loss.py) · [DistillCSE paper](https://aclanthology.org/2023.findings-emnlp.547/)
+
+For an XLM-RoBERTa Base student comparison, use `xlm-roberta` for both supervised training and distillation.
 
 To use your own teachers, cache each model separately. Pass an exported checkpoint directory containing the config, tokenizer, and weights, or a Hugging Face model ID. `HF_TOKEN` supplies access to private models. You can pin a Hub branch, tag, or commit with `--checkpoint-revision`.
 
