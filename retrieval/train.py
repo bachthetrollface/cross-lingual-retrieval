@@ -19,7 +19,7 @@ from .data import DEFAULT_SAMPLE, DIRECTIONS, Sample, Triple, triple_ids
 from .distillation import Teachers, distillcse_loss
 from .io import write_json
 from .metrics import KS, retrieval_metrics
-from .models import MODELS, TRAINABLE_MODELS, DenseEncoder, encode
+from .models import MODELS, DenseEncoder, encode
 
 LOSS_NAMES = ("loss", "contrastive_loss", "distill_loss")
 
@@ -309,7 +309,7 @@ def train(args: argparse.Namespace, workers: Workers) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train a Vietnamese–English dense retriever")
-    parser.add_argument("model", choices=TRAINABLE_MODELS)
+    parser.add_argument("model", choices=MODELS)
     parser.add_argument("--sample", type=Path, default=DEFAULT_SAMPLE)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--init-from", type=Path)

@@ -62,9 +62,9 @@ MODELS = {
     "qwen3-0.6b": ModelSpec(
         "Qwen/Qwen3-Embedding-0.6B", "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
         pooling="lasttoken", query_prefix=QWEN_PROMPT,
+        learning_rate=1e-5, checkpoint_gradients=True,
     ),
 }
-TRAINABLE_MODELS = tuple(name for name in MODELS if name != "qwen3-0.6b")
 
 
 class DenseEncoder(nn.Module):

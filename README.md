@@ -1,6 +1,6 @@
 # Cross-language passage retrieval
 
-Sentence Transformers bi-encoders fine-tuned on English–Vietnamese mMARCO v2. mE5 keeps its retrieval prefixes, BGE-M3 uses dense CLS pooling, and the masked language models use mean pooling. [mMARCO release](https://github.com/unicamp-dl/mMARCO) · [Sentence Transformers modules](https://sbert.net/docs/sentence_transformer/usage/custom_models.html)
+Sentence Transformers bi-encoders fine-tuned on English–Vietnamese mMARCO v2. mE5 keeps its retrieval prefixes, BGE-M3 uses dense CLS pooling, and the masked language models use mean pooling. Qwen3-Embedding uses a query instruction, unprefixed passages, and last-token pooling. [mMARCO release](https://github.com/unicamp-dl/mMARCO) · [Sentence Transformers modules](https://sbert.net/docs/sentence_transformer/usage/custom_models.html)
 
 ## Setup
 
@@ -48,18 +48,18 @@ bash scripts/train.sh me5-small --device cuda --wandb-mode offline
 ## Training
 
 ```bash
-for model in me5-small me5-base me5-large bge-m3 xlm-roberta xlm-roberta-large mbert mminilmv2-l6 mminilmv2-l12; do
+for model in me5-small me5-base me5-large bge-m3 xlm-roberta xlm-roberta-large mbert mminilmv2-l6 mminilmv2-l12 qwen3-0.6b; do
   bash scripts/train.sh "$model"
 done
 ```
 
-Use `bash scripts/train.sh me5-small` for a single run. `GPUS=1` selects one GPU and `WANDB_MODE=offline` logs locally. Use `RUN_DIR=runs/name` for a repeat with different settings.
+Use `bash scripts/train.sh me5-small` for a single run. `bash scripts/train.sh qwen3-0.6b --device cuda --wandb-mode offline` runs full fine-tuning for Qwen3-Embedding-0.6B. `GPUS=1` selects one GPU and `WANDB_MODE=offline` logs locally. Use `RUN_DIR=runs/name` for a repeat with different settings.
 
 XLM-RoBERTa Large has 24 layers and a hidden size of 1,024. Google's official multilingual BERT checkpoint is Base, with 12 layers and a hidden size of 768. [XLM-RoBERTa Large config](https://huggingface.co/FacebookAI/xlm-roberta-large/blob/c23d21b0620b635a76227c604d44e43a9f0ee389/config.json) · [Google BERT releases](https://github.com/google-research/bert#pre-trained-models)
 
-Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large, BGE-M3, and XLM-RoBERTa Large.
+Each global batch of 16 triples produces two updates, first Vietnamese queries against English passages, then English queries against Vietnamese passages. With two GPUs, each rank handles eight triples and sees passages from both ranks as negatives. Ten epochs give 12,500 scheduled updates. Training uses FP16 mixed precision on CUDA, lengths of 64 query and 160 passage tokens, and gradient checkpointing for mE5-large, BGE-M3, XLM-RoBERTa Large, and Qwen3-Embedding-0.6B.
 
-Start with AdamW at `2e-5` for the small/base encoders and `1e-5` for mE5-large, BGE-M3, and XLM-RoBERTa Large. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. Each improvement moves the former best to `runs/<name>/previous-best` and removes any older retained checkpoint. W&B and `history.json` record per-direction metrics.
+Start with AdamW at `1e-5` for the models that use gradient checkpointing by default and `2e-5` for the other models. Weight decay is `0.01` with a 10% linear warmup, cosine decay, and gradient clipping at `1.0`. Use `--lr` to override. Every epoch ranks against the held-out triples’ pooled passages. Mean Recall@20 across the two directions selects `runs/<name>/best`, with mean nDCG@10 as the tiebreaker. Each improvement moves the former best to `runs/<name>/previous-best` and removes any older retained checkpoint. W&B and `history.json` record per-direction metrics.
 
 ## DistillCSE
 
