@@ -46,8 +46,9 @@ class PassageIndex:
         shard = bisect_right(self.offsets, index) - 1
         return str(self.shards[shard].ids[index - self.offsets[shard]])
 
-    def search(self, queries: torch.Tensor) -> list[list[str]]:
-        k = max(KS)
+    def search(self, queries: torch.Tensor, k: int = max(KS)) -> list[list[str]]:
+        if k < 1:
+            raise ValueError("Search depth must be positive")
         scores = queries.new_empty((len(queries), 0))
         indices = torch.empty_like(scores, dtype=torch.long)
         for offset, shard in zip(self.offsets, self.shards, strict=True):

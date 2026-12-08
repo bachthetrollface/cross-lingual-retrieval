@@ -1,6 +1,8 @@
 # Cross-language passage retrieval
 
-Sentence Transformers bi-encoders fine-tuned on English–Vietnamese mMARCO v2. mE5 keeps its retrieval prefixes, BGE-M3 uses dense CLS pooling, and the masked language models use mean pooling. Qwen3-Embedding uses a query instruction, unprefixed passages, and last-token pooling. [mMARCO release](https://github.com/unicamp-dl/mMARCO) · [Sentence Transformers modules](https://sbert.net/docs/sentence_transformer/usage/custom_models.html)
+Fine-tuning for Sentence Transformers bi-encoders and a multilingual cross-encoder on English–Vietnamese mMARCO v2. mE5 keeps its retrieval prefixes, BGE-M3 uses dense CLS pooling, and the masked language models use mean pooling. Qwen3-Embedding uses a query instruction, unprefixed passages, and last-token pooling. [mMARCO release](https://github.com/unicamp-dl/mMARCO) · [Sentence Transformers modules](https://sbert.net/docs/sentence_transformer/usage/custom_models.html)
+
+For checkpoint selection and comparable benchmark runs, see the [training, validation, and final evaluation protocol](DOCUMENTATION.md#training-and-validation).
 
 ## Setup
 
@@ -110,6 +112,29 @@ TREC DL supplies the judged MS MARCO test topics and graded qrels. The test quer
 The default pooled benchmark ranks all judged passages plus up to 50,000 seeded distractors per corpus. mMARCO pools share passage IDs across languages. Use `--scope full` for exhaustive retrieval over disk-backed vectors. English MIRACL alone requires about 63 GiB of vectors per 1,024-dimensional model.
 
 Reports in `reports/` contain Recall, MRR, and graded nDCG at 5, 10, and 20 for each pair. TREC Recall and MRR count grades 2 and 3 as relevant. The timed phase includes query tokenization, encoding, search, and returned IDs. It reports average, p50, and p99 for batch latency, throughput, process RSS, and per-batch peak CUDA memory, plus overall queries per second. Translation and index construction happen before timing. Use `--query-batch-size 1` to measure single-query latency.
+
+## Cross-encoder reranking
+
+Fine-tune the mMARCO-trained multilingual MiniLM planned for the local demo or BGE Reranker v2 M3. Each existing training triple supplies a positive and a negative pair in both language directions for the Sentence Transformers binary cross-entropy recipe. [MiniLM checkpoint](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1) · [BGE reranker checkpoint](https://huggingface.co/BAAI/bge-reranker-v2-m3) · [Sentence Transformers MS MARCO recipes](https://www.sbert.net/examples/cross_encoder/training/ms_marco/README.html)
+
+```bash
+# Reuse data/mmarco-sample.json from retrieval.data.
+bash scripts/train_reranker.sh mmarco-minilm
+bash scripts/train_reranker.sh bge-reranker-v2-m3
+```
+
+The launcher defaults to two CUDA GPUs and 10 epochs. The query, passage, and special tokens share a 512-token budget. If a pair exceeds it, the tokenizer trims from the longer side until it fits. Use `--max-length 256` for a shorter budget, `GPUS=1` for one GPU, or `RUN_DIR=runs/name` for a separate run. BGE starts with eight training pairs per device and two gradient accumulation steps.
+
+The fixed retriever searches the held-out triples' pooled passages once. The reranker is evaluated each epoch on those candidates, retaining queries whose relevant passages were missed. Mean nDCG@10 across both directions selects `runs/<model>/best`. The run records `run.json` and `history.json`. To use a fine-tuned dense retriever, pass the same checkpoint via `--retriever-checkpoint` for training validation and `--checkpoint` for standalone evaluation.
+
+```bash
+# Compare the original MiniLM with its fine-tuned checkpoint on the default benchmark pairs.
+bash scripts/evaluate_reranker.sh me5-small --reranker-max-length 512
+bash scripts/evaluate_reranker.sh me5-small --reranker-max-length 512 \
+  --reranker runs/mmarco-minilm/best
+```
+
+The benchmark uses the same suites, language pairs, and scopes as dense evaluation. By default it retrieves 50 passages, reorders the first 20, and preserves the order of the tail. Set `--retrieve-k` and `--rerank-k` to change the depths. Reports show dense-only metrics on that same candidate list alongside the reranked Recall, MRR, and graded nDCG at 5, 10, and 20. The runtime profile includes passage lookup, pair tokenization, scoring, and sorting. Full-corpus evaluation builds a reusable SQLite text cache in the evaluation cache directory. [Pretrained and fine-tuned MiniLM and BGE commands](DOCUMENTATION.md#reranking-benchmark)
 
 ## Push to Hugging Face
 

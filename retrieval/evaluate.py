@@ -1,4 +1,6 @@
 import argparse
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from itertools import batched
 from pathlib import Path
 from time import perf_counter
@@ -7,13 +9,15 @@ import numpy as np
 import psutil
 import torch
 
-from .benchmarks import SUITES, corpus_documents, evaluation_cases, load_topics, pool_documents
+from .benchmarks import SUITES, Case, corpus_documents, evaluation_cases, load_topics, pool_documents
 from .index import PassageIndex, disk_index, full_index_path, memory_index
 from .io import write_json
-from .metrics import retrieval_metrics
+from .metrics import KS, retrieval_metrics
 from .models import MODELS, DenseEncoder, encode, inference_options
 
 MIB = 1024**2
+BatchReranker = Callable[[Sequence[tuple[str, str]], list[list[str]]], list[list[str]]]
+CorpusReranker = Callable[[Case, list[tuple[str, str]] | None], AbstractContextManager[BatchReranker]]
 
 
 def percentiles(values: list[float]) -> dict[str, float]:
@@ -25,26 +29,37 @@ def percentiles(values: list[float]) -> dict[str, float]:
 
 
 @torch.inference_mode()
+def retrieve_candidates(
+    encoder: DenseEncoder, index: PassageIndex, items: Sequence[tuple[str, str]],
+    device: torch.device, batch_size: int, k: int,
+) -> list[list[str]]:
+    vectors = encode(
+        encoder, (text for _, text in items), query=True, batch_size=batch_size,
+        device=device, output_device=device,
+    )
+    return index.search(vectors, k=k)
+
+
+@torch.inference_mode()
 def search_with_profile(
     encoder: DenseEncoder, index: PassageIndex, queries: dict[str, str], device: torch.device,
-    batch_size: int, warmup_batches: int,
+    batch_size: int, warmup_batches: int, *, k: int = max(KS),
+    reranker: BatchReranker | None = None, dense_rankings: dict[str, list[str]] | None = None,
 ) -> tuple[dict[str, list[str]], dict]:
     using_cuda = device.type == "cuda"
     batches = list(batched(queries.items(), batch_size))
     if not batches:
         raise ValueError("No queries to evaluate")
 
-    def search(items):
-        vectors = encode(
-            encoder, (text for _, text in items), query=True, batch_size=batch_size,
-            device=device, output_device=device,
-        )
-        return index.search(vectors)
+    def rank(items):
+        candidates = retrieve_candidates(encoder, index, items, device, batch_size, k)
+        ranked = candidates if reranker is None else reranker(items, candidates)
+        return candidates, ranked
 
     if using_cuda:
         torch.cuda.empty_cache()
     for index_in_warmup in range(warmup_batches):
-        search(batches[index_in_warmup % len(batches)])
+        rank(batches[index_in_warmup % len(batches)])
 
     rankings, seconds, rates = {}, [], []
     process = psutil.Process()
@@ -56,7 +71,7 @@ def search_with_profile(
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         start = perf_counter()
-        ranked = search(items)
+        candidates, ranked = rank(items)
         if using_cuda:
             torch.cuda.synchronize(device)
         elapsed = perf_counter() - start
@@ -67,6 +82,8 @@ def search_with_profile(
             memory["gpu_peak_allocated_mib"].append(torch.cuda.max_memory_allocated(device) / MIB)
             memory["gpu_peak_reserved_mib"].append(torch.cuda.max_memory_reserved(device) / MIB)
         rankings.update({qid: ids for (qid, _), ids in zip(items, ranked, strict=True)})
+        if dense_rankings is not None:
+            dense_rankings.update({qid: ids for (qid, _), ids in zip(items, candidates, strict=True)})
 
     return rankings, {
         "timed_batches": len(batches),
@@ -77,7 +94,11 @@ def search_with_profile(
     }
 
 
-def evaluate(args, cases) -> None:
+def evaluate(
+    args: argparse.Namespace, cases: list[Case], *,
+    reranker_for_corpus: CorpusReranker | None = None,
+    retrieve_k: int = max(KS), report_suffix: str = "", reranking_settings: dict | None = None,
+) -> None:
     device, dtype = inference_options(args.device)
     encoder = DenseEncoder(
         args.model, args.checkpoint, checkpoint_revision=args.checkpoint_revision,
@@ -91,7 +112,7 @@ def evaluate(args, cases) -> None:
             run_name = Path(encoder.source).parent.name
         else:
             run_name = f"{encoder.source.replace('/', '--')}-{encoder.revision[:8]}"
-        output = Path("reports") / f"{run_name}.{args.scope}.json"
+        output = Path("reports") / f"{run_name}.{args.scope}{report_suffix}.json"
     report = {
         "model": args.model,
         "weights": encoder.source,
@@ -111,50 +132,62 @@ def evaluate(args, cases) -> None:
         report.update({"distractors": args.distractors, "pool_seed": args.seed, "index_vector_dtype": "float32"})
     else:
         report.update({"shard_size": args.shard_size, "index_vector_dtype": "float16"})
+    if reranking_settings is not None:
+        report["reranking"] = reranking_settings
 
     index = None
     index_key = None
-    for case in cases:
-        print(f"Evaluating {case.suite} {case.pair} ({args.scope})", flush=True)
-        topics = load_topics(case, args.cache_dir, device)
-        key = (case.suite, case.corpus) if args.scope == "pool" else case.corpus
-        if index_key != key:
-            index = None
-            if args.scope == "pool":
-                documents = pool_documents(case, topics, args.cache_dir, args.distractors, args.seed)
-                index = memory_index(encoder, documents, device, args.doc_batch_size)
+    reranker = None
+    with ExitStack() as corpus_resources:
+        for case in cases:
+            print(f"Evaluating {case.suite} {case.pair} ({args.scope})", flush=True)
+            topics = load_topics(case, args.cache_dir, device)
+            key = (case.suite, case.corpus) if args.scope == "pool" else case.corpus
+            if index_key != key:
+                corpus_resources.close()
+                index = reranker = documents = None
+                if args.scope == "pool":
+                    documents = pool_documents(case, topics, args.cache_dir, args.distractors, args.seed)
+                    index = memory_index(encoder, documents, device, args.doc_batch_size)
+                else:
+                    path = full_index_path(args.cache_dir, encoder, case.corpus, args.shard_size, device)
+                    index = disk_index(path, encoder, corpus_documents(case), device, args.doc_batch_size, args.shard_size)
+                if reranker_for_corpus is not None:
+                    reranker = corpus_resources.enter_context(reranker_for_corpus(case, documents))
                 del documents
-            else:
-                path = full_index_path(args.cache_dir, encoder, case.corpus, args.shard_size, device)
-                index = disk_index(path, encoder, corpus_documents(case), device, args.doc_batch_size, args.shard_size)
-            index_key = key
-        rankings, profile = search_with_profile(
-            encoder, index, topics.queries, device, args.query_batch_size, args.warmup_batches,
-        )
-        values = retrieval_metrics(rankings, topics.qrels, topics.relevant_grade)
-        report["results"].append({
-            "suite": case.suite,
-            "pair": case.pair,
-            "corpus": case.corpus,
-            "queries": len(topics.queries),
-            "documents": index.count,
-            "index_mib": index.size_bytes / MIB,
-            "translation": topics.translation,
-            "binary_relevance_threshold": topics.relevant_grade,
-            "metrics": values,
-            "profile": profile,
-        })
-        write_json(output, report)
-        print(
-            f"Recall@20 {values['recall@20']:.4f} · nDCG@10 {values['ndcg@10']:.4f} · "
-            f"{profile['overall_throughput_qps']:.1f} queries/s",
-            flush=True,
-        )
+                index_key = key
+            dense_rankings = {} if reranker is not None else None
+            rankings, profile = search_with_profile(
+                encoder, index, topics.queries, device, args.query_batch_size, args.warmup_batches,
+                k=retrieve_k, reranker=reranker, dense_rankings=dense_rankings,
+            )
+            values = retrieval_metrics(rankings, topics.qrels, topics.relevant_grade)
+            result = {
+                "suite": case.suite,
+                "pair": case.pair,
+                "corpus": case.corpus,
+                "queries": len(topics.queries),
+                "documents": index.count,
+                "index_mib": index.size_bytes / MIB,
+                "translation": topics.translation,
+                "binary_relevance_threshold": topics.relevant_grade,
+                "metrics": values,
+                "profile": profile,
+            }
+            if dense_rankings is not None:
+                result["retriever_metrics"] = retrieval_metrics(dense_rankings, topics.qrels, topics.relevant_grade)
+            report["results"].append(result)
+            write_json(output, report)
+            print(
+                f"Recall@20 {values['recall@20']:.4f} · nDCG@10 {values['ndcg@10']:.4f} · "
+                f"{profile['overall_throughput_qps']:.1f} queries/s",
+                flush=True,
+            )
     print(f"Wrote {output}")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Benchmark pretrained or fine-tuned retrieval models")
+def evaluation_parser(description: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("model", choices=MODELS)
     parser.add_argument("--checkpoint", help="Local model directory or Hugging Face model ID")
     parser.add_argument("--checkpoint-revision", help="Hugging Face branch, tag, or commit")
@@ -172,16 +205,24 @@ def main() -> None:
     parser.add_argument("--doc-batch-size", type=int, default=64)
     parser.add_argument("--warmup-batches", type=int, default=2)
     parser.add_argument("--shard-size", type=int, default=65_536, help="Passages per disk shard in full-corpus mode")
-    args = parser.parse_args()
+    return parser
+
+
+def parse_cases(parser: argparse.ArgumentParser, args: argparse.Namespace) -> list[Case]:
     if min(args.query_batch_size, args.doc_batch_size, args.shard_size) < 1:
         parser.error("Batch and shard sizes must be positive")
     if min(args.distractors, args.warmup_batches) < 0:
         parser.error("Distractor and warm-up counts must be nonnegative")
     try:
-        cases = evaluation_cases(args.suites, args.pairs)
+        return evaluation_cases(args.suites, args.pairs)
     except ValueError as error:
         parser.error(str(error))
-    evaluate(args, cases)
+
+
+def main() -> None:
+    parser = evaluation_parser("Benchmark pretrained or fine-tuned retrieval models")
+    args = parser.parse_args()
+    evaluate(args, parse_cases(parser, args))
 
 
 if __name__ == "__main__":
