@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from bisect import bisect_right
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -6,12 +8,15 @@ from itertools import batched
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
 
 from .metrics import KS
-from .models import DenseEncoder, encode
+
+if TYPE_CHECKING:
+    from .models import DenseEncoder
 
 
 @dataclass
@@ -47,6 +52,17 @@ class PassageIndex:
         return str(self.shards[shard].ids[index - self.offsets[shard]])
 
     def search(self, queries: torch.Tensor, k: int = max(KS)) -> list[list[str]]:
+        _, indices = self._topk(queries, k)
+        return [[self.lookup(index) for index in row] for row in indices.cpu().tolist()]
+
+    def search_with_scores(self, queries: torch.Tensor, k: int = max(KS)) -> list[list[tuple[str, float]]]:
+        scores, indices = self._topk(queries, k)
+        return [
+            [(self.lookup(index), score) for index, score in zip(index_row, score_row, strict=True)]
+            for index_row, score_row in zip(indices.cpu().tolist(), scores.cpu().tolist(), strict=True)
+        ]
+
+    def _topk(self, queries: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
         if k < 1:
             raise ValueError("Search depth must be positive")
         scores = queries.new_empty((len(queries), 0))
@@ -62,12 +78,14 @@ class PassageIndex:
             indices = torch.cat((indices, best_indices + offset), dim=1)
             scores, positions = scores.topk(min(k, scores.shape[1]), dim=1)
             indices = indices.gather(1, positions)
-        return [[self.lookup(index) for index in row] for row in indices.cpu().tolist()]
+        return scores, indices
 
 
 def memory_index(
     encoder: DenseEncoder, rows: Iterable[tuple[str, str]], device: torch.device, batch_size: int,
 ) -> PassageIndex:
+    from .models import encode
+
     ids, texts = zip(*rows, strict=True)
     vectors = encode(encoder, texts, query=False, batch_size=batch_size, device=device, output_device=device)
     return PassageIndex([Shard(np.asarray(ids), vectors)])
@@ -96,6 +114,8 @@ def disk_index(
     batch_size: int, shard_size: int,
 ) -> PassageIndex:
     if not path.is_dir():
+        from .models import encode
+
         print(f"Building disk index {path.name}", flush=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=path.parent) as temporary:

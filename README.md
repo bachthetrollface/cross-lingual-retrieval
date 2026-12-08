@@ -113,6 +113,46 @@ The default pooled benchmark ranks all judged passages plus up to 50,000 seeded 
 
 Reports in `reports/` contain Recall, MRR, and graded nDCG at 5, 10, and 20 for each pair. TREC Recall and MRR count grades 2 and 3 as relevant. The timed phase includes query tokenization, encoding, search, and returned IDs. It reports average, p50, and p99 for batch latency, throughput, process RSS, and per-batch peak CUDA memory, plus overall queries per second. Translation and index construction happen before timing. Use `--query-batch-size 1` to measure single-query latency.
 
+### Final retrieval comparison
+
+| Run | Query and passage ranking |
+| --- | --- |
+| Translated-query BM25 | Translate each cross-language query into the passage language with NLLB. Rank passages by BM25. |
+| Dense retrieval | Search with the original benchmark query and the selected dense checkpoint. |
+| Hybrid retrieval | Run both retrievers on the same passage pool and fuse their ranked lists by passage ID. |
+| Hybrid retrieval with reranking | Apply a cross-encoder to the top fused candidates using the original benchmark query. |
+
+Compare hybrid retrieval against both standalone baselines to measure the effect of fusion. Compare the two hybrid runs on the same fused candidates to measure the effect of reranking. Match query IDs, passage scope, pool seed, and relevance judgments across all runs. Report quality per suite and language pair.
+
+BM25 with a cross-encoder is an optional experiment for measuring reranking on lexical candidates.
+
+Run the lexical baseline in the Kaggle T4 environment after the main setup cell.
+
+```bash
+python -m pip install -r lexical/requirements.txt
+python -m lexical.evaluate --device cuda --output reports/nllb-bm25.json
+```
+
+Lexical and hybrid reports include `profile` for timing with cached translations and `end_to_end_profile` for cross-language timing with live NLLB by default. Use `--no-profile-live-translation` to skip the second pass. See the [lexical evaluation guide](lexical/README.md) for details.
+
+### Hybrid evaluation
+
+Run the hybrid evaluator in the same Kaggle environment. Use the same model, checkpoint, and passage-pool settings as the standalone dense and lexical runs.
+
+```bash
+dense=(me5-small --checkpoint runs/me5-small/best --device cuda)
+
+python -m hybrid.evaluate "${dense[@]}" --fusion rrf --output reports/hybrid-rrf.json
+python -m hybrid.evaluate "${dense[@]}" --fusion weighted-sum --alpha 0.7 \
+  --output reports/hybrid-weighted-sum.json
+python -m hybrid.evaluate "${dense[@]}" --fusion rrf --rerank --reranker-max-length 512 \
+  --output reports/hybrid-rrf-reranked.json
+```
+
+`--fusion rrf` is the default and sums `1 / (k + rank)` for every list containing the passage, using one-based ranks and `--rrf-k 60` by default. `--fusion weighted-sum` min–max normalizes each retriever's returned scores per query and ranks by `(1 - alpha) * BM25 + alpha * dense`. A missing hit contributes zero, and a list with equal scores gives each returned hit a normalized score of one. `--alpha` defaults to `0.5`, with `0` reproducing the lexical ordering and `1` reproducing the dense ordering.
+
+Both branches retrieve 50 candidates by default (`--candidate-k`). Fusion keeps 50 (`--retrieve-k`). With `--rerank`, MiniLM reranks the top 20 (`--rerank-k`) using the original query. Use `--reranker` to select another checkpoint and give the reranked run the same fusion settings as its hybrid comparison. Its JSON report includes the fused ranking's metrics under `retriever_metrics` and the reranked metrics under `metrics`.
+
 ## Cross-encoder reranking
 
 Fine-tune the mMARCO-trained multilingual MiniLM planned for the local demo or BGE Reranker v2 M3. Each existing training triple supplies a positive and a negative pair in both language directions for the Sentence Transformers binary cross-entropy recipe. [MiniLM checkpoint](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1) · [BGE reranker checkpoint](https://huggingface.co/BAAI/bge-reranker-v2-m3) · [Sentence Transformers MS MARCO recipes](https://www.sbert.net/examples/cross_encoder/training/ms_marco/README.html)
