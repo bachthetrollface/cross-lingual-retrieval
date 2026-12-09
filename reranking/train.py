@@ -1,4 +1,5 @@
 import argparse
+import os
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
@@ -98,7 +99,8 @@ def train(args: argparse.Namespace) -> None:
         eval_strategy="epoch", save_strategy="best", save_total_limit=2, save_only_model=True,
         metric_for_best_model="val/mean/ndcg@10", greater_is_better=True,
         ddp_find_unused_parameters=False,
-        report_to="none", logging_steps=args.log_every,
+        report_to="wandb" if args.wandb_mode != "disabled" else "none", logging_steps=args.log_every,
+        run_name=args.output.name,
     )
     set_seed(args.seed)
     device = training_args.device
@@ -130,14 +132,26 @@ def train(args: argparse.Namespace) -> None:
         model=model, args=training_args, train_dataset=dataset,
         loss=BinaryCrossEntropyLoss(model), evaluator=evaluator,
     )
+    run = None
     if trainer.is_world_process_zero():
         settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
-        write_json(args.output / "run.json", {
+        config = {
             **settings, "weights": source, "revision": revision, "max_length": model.max_seq_length,
             "sample_sha256": sample.sha256, "train_pairs": len(dataset), "validation_triples": len(sample.validation),
             "validation_retriever": retriever_settings, "world_size": training_args.world_size,
-        })
-    trainer.train()
+        }
+        write_json(args.output / "run.json", config)
+        if args.wandb_mode != "disabled":
+            import wandb
+            run = wandb.init(
+                project=args.wandb_project, name=args.output.name, mode=args.wandb_mode,
+                dir=str(args.output), config=config,
+            )
+    try:
+        trainer.train()
+    finally:
+        if run is not None:
+            run.finish()
     if trainer.is_world_process_zero():
         checkpoint = Path(trainer.state.best_model_checkpoint)
         (args.output / "best").symlink_to(checkpoint.name, target_is_directory=True)
@@ -163,6 +177,8 @@ def main() -> None:
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--wandb-project", default=os.environ.get("WANDB_PROJECT", "cross-lingual-retrieval"))
+    parser.add_argument("--wandb-mode", choices=("online", "offline", "disabled"), default=os.environ.get("WANDB_MODE", "online"))
     parser.add_argument("--log-every", type=int, default=25)
     parser.add_argument("--device", choices=("cpu", "cuda"))
     add_depth_arguments(parser)

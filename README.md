@@ -167,6 +167,8 @@ The launcher defaults to two CUDA GPUs and 10 epochs. The query, passage, and sp
 
 The fixed retriever searches the held-out triples' pooled passages once. The reranker is evaluated each epoch on those candidates, retaining queries whose relevant passages were missed. Mean nDCG@10 across both directions selects `runs/<model>/best`. The run records `run.json` and `history.json`. To use a fine-tuned dense retriever, pass the same checkpoint via `--retriever-checkpoint` for training validation and `--checkpoint` for standalone evaluation.
 
+Reranker training logs to W&B online by default in the `cross-lingual-retrieval` project. Use `--wandb-mode offline` to log locally, `--wandb-mode disabled` to turn it off, or `--wandb-project` to select another project. The launcher also accepts `WANDB_MODE` and `WANDB_PROJECT`.
+
 ```bash
 # Compare the original MiniLM with its fine-tuned checkpoint on the default benchmark pairs.
 bash scripts/evaluate_reranker.sh me5-small --reranker-max-length 512
